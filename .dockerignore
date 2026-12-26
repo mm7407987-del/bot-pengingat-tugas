@@ -1,0 +1,12 @@
+.venv/
+.git/
+.pytest_cache/
+__pycache__/
+*.pyc
+.env
+tugas.db
+tests/
+requirements-dev.txt
+pytest.ini
+PROJECT.md
+README.md
