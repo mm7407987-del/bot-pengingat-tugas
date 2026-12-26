@@ -4,9 +4,10 @@ import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
@@ -17,6 +18,8 @@ from telegram.ext import (
 )
 
 DB_FILE = os.environ.get("DB_FILE", "").strip() or "tugas.db"
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+MAKS_ID_TUGAS = 2_147_483_647
 # WIB: Asia/Jakarta, WITA: Asia/Makassar, WIT: Asia/Jayapura
 ZONA = ZoneInfo(os.environ.get("ZONA", "").strip() or "Asia/Makassar")
 # Pengingat dikirim saat sisa waktu mencapai: 3 hari, 1 hari, 3 jam, dan saat deadline
@@ -26,14 +29,49 @@ CONTOH = "/tambah Laporan Fisika | 2027-01-10 23:59"
 
 
 # ---------- Database ----------
+def pakai_postgres():
+    return bool(DATABASE_URL)
+
+
+def _hubungkan_postgres():
+    import psycopg
+
+    url = DATABASE_URL
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    return psycopg.connect(url, prepare_threshold=None)
+
+
 def jalankan(sql, data=()):
-    """Jalankan satu perintah SQL, kembalikan (hasil, jumlah baris berubah)."""
+    """Jalankan satu perintah SQL (SQLite atau PostgreSQL), kembalikan (hasil, jumlah baris berubah)."""
+    if pakai_postgres():
+        sql_pg = sql.replace("?", "%s")
+        with _hubungkan_postgres() as db, db.cursor() as cur:
+            cur.execute(sql_pg, data)
+            hasil = cur.fetchall() if cur.description is not None else []
+            return hasil, cur.rowcount
+
     with closing(sqlite3.connect(DB_FILE)) as db, db:
         cur = db.execute(sql, data)
         return cur.fetchall(), cur.rowcount
 
 
 def siapkan_db():
+    if pakai_postgres():
+        jalankan(
+            """CREATE TABLE IF NOT EXISTS tugas (
+                   id SERIAL PRIMARY KEY,
+                   chat_id BIGINT NOT NULL,
+                   nama TEXT NOT NULL,
+                   deadline TEXT NOT NULL,
+                   tahap INTEGER NOT NULL DEFAULT 0
+               )"""
+        )
+        jalankan(
+            "ALTER TABLE tugas ADD COLUMN IF NOT EXISTS tahap INTEGER NOT NULL DEFAULT 0"
+        )
+        return
+
     folder = os.path.dirname(DB_FILE)
     if folder:
         os.makedirs(folder, exist_ok=True)
@@ -136,14 +174,17 @@ async def hapus(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         nomor = int(context.args[0])
+    except (IndexError, ValueError):
+        await update.message.reply_text("Contoh: /hapus 1")
+        return
+    if nomor <= 0 or nomor > MAKS_ID_TUGAS:
+        terhapus = 0
+    else:
         # chat_id ikut dicek agar orang lain tidak bisa menghapus tugasmu
         _, terhapus = jalankan(
             "DELETE FROM tugas WHERE id = ? AND chat_id = ?",
             (nomor, update.effective_chat.id),
         )
-    except (IndexError, ValueError, OverflowError):
-        await update.message.reply_text("Contoh: /hapus 1")
-        return
     pesan = "Tugas dihapus 🗑️" if terhapus else "Nomor tugas tidak ditemukan."
     await update.message.reply_text(pesan)
 
@@ -190,13 +231,16 @@ async def selesai_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         _, nomor_teks = query.data.split(":", 1)
         nomor = int(nomor_teks)
+    except ValueError:
+        return
+    if nomor <= 0 or nomor > MAKS_ID_TUGAS:
+        terhapus = 0
+    else:
         # chat_id ikut dicek agar chat lain tidak bisa menandai selesai tugas milikmu
         _, terhapus = jalankan(
             "DELETE FROM tugas WHERE id = ? AND chat_id = ?",
             (nomor, update.effective_chat.id),
         )
-    except (ValueError, OverflowError):
-        return
 
     teks_lama = query.message.text if query.message and query.message.text else ""
     if terhapus:
@@ -225,19 +269,45 @@ def ambil_token(nilai=None):
     return token
 
 
-def main():
-    token = ambil_token()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    # httpx mencatat URL yang berisi token, jadi hanya tampilkan peringatan
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    siapkan_db()
-    app = Application.builder().token(token).build()
+def buat_aplikasi(token, dengan_job_queue=True):
+    """Bangun Application Telegram beserta seluruh handler perintah dan tombol."""
+    builder = Application.builder().token(token)
+    if not dengan_job_queue:
+        builder = builder.job_queue(None)
+    app = builder.build()
     hanya_pesan_baru = filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler("start", start, filters=hanya_pesan_baru))
     app.add_handler(CommandHandler("tambah", tambah, filters=hanya_pesan_baru))
     app.add_handler(CommandHandler("list", daftar, filters=hanya_pesan_baru))
     app.add_handler(CommandHandler("hapus", hapus, filters=hanya_pesan_baru))
     app.add_handler(CallbackQueryHandler(selesai_callback, pattern=r"^selesai:\d+$"))
+    return app
+
+
+async def proses_update_webhook(payload, token):
+    """Proses satu update JSON dari Telegram Webhook secara stateless (serverless)."""
+    siapkan_db()
+    app = buat_aplikasi(token, dengan_job_queue=False)
+    async with app:
+        update = Update.de_json(payload, app.bot)
+        if update is not None:
+            await app.process_update(update)
+
+
+async def jalankan_pengingat_sekali(token):
+    """Jalankan satu kali pengecekan pengingat (dipanggil oleh endpoint Cron)."""
+    siapkan_db()
+    async with Bot(token=token) as tg_bot:
+        await cek_pengingat(SimpleNamespace(bot=tg_bot))
+
+
+def main():
+    token = ambil_token()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # httpx mencatat URL yang berisi token, jadi hanya tampilkan peringatan
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    siapkan_db()
+    app = buat_aplikasi(token, dengan_job_queue=True)
     app.job_queue.run_repeating(cek_pengingat, interval=60, first=5)
     print("Bot berjalan. Tekan Ctrl+C untuk berhenti.")
     app.run_polling()

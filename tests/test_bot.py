@@ -99,6 +99,7 @@ def buat_context(args=None, error_kirim=None):
 def db_uji(tmp_path, monkeypatch):
     """Gunakan SQLite sementara agar tugas.db asli tidak tersentuh."""
     path_db = tmp_path / "test_tugas.db"
+    monkeypatch.setattr(bot, "DATABASE_URL", "")
     monkeypatch.setattr(bot, "DB_FILE", str(path_db))
     bot.siapkan_db()
     return path_db
@@ -207,6 +208,7 @@ def test_siapkan_db_buat_tabel_baru(db_uji):
 
 def test_siapkan_db_migrasi_tabel_lama(tmp_path, monkeypatch):
     path_db = tmp_path / "lama.db"
+    monkeypatch.setattr(bot, "DATABASE_URL", "")
     monkeypatch.setattr(bot, "DB_FILE", str(path_db))
     with sqlite3.connect(path_db) as db:
         db.execute(
@@ -231,6 +233,7 @@ def test_siapkan_db_migrasi_tabel_lama(tmp_path, monkeypatch):
 
 def test_siapkan_db_buat_folder_induk_otomatis(tmp_path, monkeypatch):
     path_db = tmp_path / "data" / "sub" / "tugas.db"
+    monkeypatch.setattr(bot, "DATABASE_URL", "")
     monkeypatch.setattr(bot, "DB_FILE", str(path_db))
 
     bot.siapkan_db()
@@ -527,3 +530,137 @@ def test_callback_handler_pattern_selesai():
     assert handler.check_update(Update(update_id=1, callback_query=cb_cocok))
     assert handler.check_update(Update(update_id=2, callback_query=cb_huruf)) is False
     assert handler.check_update(Update(update_id=3, callback_query=cb_lain)) is False
+
+
+# ---------- Kelompok 6: Dual Database & Mode Serverless ----------
+def test_jalankan_postgres_konversi_placeholder_dan_cek_description(monkeypatch):
+    tercatat = []
+
+    class FakeCursor:
+        def __init__(self):
+            self.description = None
+            self.rowcount = 0
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, data=()):
+            tercatat.append((sql, data))
+            if sql.strip().upper().startswith("SELECT"):
+                self.description = [("id",), ("nama",)]
+                self._rows = [(1, "Laporan")]
+                self.rowcount = 1
+            else:
+                self.description = None
+                self._rows = []
+                self.rowcount = 1
+
+        def fetchall(self):
+            if self.description is None:
+                raise AssertionError("fetchall dipanggil saat description None")
+            return self._rows
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def cursor(self):
+            return FakeCursor()
+
+    monkeypatch.setattr(bot, "DATABASE_URL", "postgresql://user:pass@host/db")
+    monkeypatch.setattr(bot, "_hubungkan_postgres", lambda: FakeConn())
+
+    hasil_insert, ubah = bot.jalankan(
+        "INSERT INTO tugas (chat_id, nama) VALUES (?, ?)", (100, "Laporan")
+    )
+    assert hasil_insert == []
+    assert ubah == 1
+    assert tercatat[0] == (
+        "INSERT INTO tugas (chat_id, nama) VALUES (%s, %s)",
+        (100, "Laporan"),
+    )
+
+    hasil_select, jumlah = bot.jalankan(
+        "SELECT id, nama FROM tugas WHERE chat_id = ?", (100,)
+    )
+    assert hasil_select == [(1, "Laporan")]
+    assert jumlah == 1
+    assert tercatat[1] == (
+        "SELECT id, nama FROM tugas WHERE chat_id = %s",
+        (100,),
+    )
+
+
+def test_siapkan_db_postgres_skema_bigint_dan_serial(monkeypatch):
+    perintah_sql = []
+
+    class FakeCursor:
+        def __init__(self):
+            self.description = None
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, data=()):
+            perintah_sql.append(sql)
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def cursor(self):
+            return FakeCursor()
+
+    monkeypatch.setattr(bot, "DATABASE_URL", "postgres://user:pass@host/db")
+    monkeypatch.setattr(bot, "_hubungkan_postgres", lambda: FakeConn())
+
+    bot.siapkan_db()
+
+    assert len(perintah_sql) == 2
+    assert "CREATE TABLE IF NOT EXISTS tugas" in perintah_sql[0]
+    assert "id SERIAL PRIMARY KEY" in perintah_sql[0]
+    assert "chat_id BIGINT NOT NULL" in perintah_sql[0]
+    assert "ALTER TABLE tugas ADD COLUMN IF NOT EXISTS tahap" in perintah_sql[1]
+
+
+def test_hapus_dan_selesai_id_di_luar_batas(db_uji, monkeypatch):
+    atur_waktu(monkeypatch, 2026, 12, 26, 10, 0)
+    asyncio.run(
+        bot.tambah(
+            buat_update(chat_id=100, text="/tambah Tugas A | 2026-12-28 10:00"),
+            buat_context(),
+        )
+    )
+
+    for arg in ("0", "-5", "99999999999999999999"):
+        u = buat_update(chat_id=100, text=f"/hapus {arg}")
+        asyncio.run(bot.hapus(u, buat_context(args=[arg])))
+        assert u.message.balasan == ["Nomor tugas tidak ditemukan."]
+
+    for data in ("selesai:0", "selesai:99999999999999999999"):
+        u_cb = buat_update_callback(chat_id=100, data=data, teks_pesan="Pengingat")
+        asyncio.run(bot.selesai_callback(u_cb, buat_context()))
+        assert u_cb.callback_query.dijawab is True
+        assert "sudah selesai atau dihapus sebelumnya" in u_cb.callback_query.teks_edit[0]
+
+    assert len(isi_tabel_tugas()) == 1
+
+
+def test_buat_aplikasi_mode_serverless_tanpa_job_queue():
+    app = bot.buat_aplikasi("123:ABC", dengan_job_queue=False)
+    assert app.job_queue is None
+    assert len(app.handlers[0]) == 5
