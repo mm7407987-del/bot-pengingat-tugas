@@ -6,25 +6,27 @@
 Proyek untuk portofolio, magang, dan kerja. Bot Telegram yang mencatat tugas kuliah dan mengingatkan sebelum deadline.
 
 ## Teknologi
-Python, python-telegram-bot (dengan JobQueue), SQLite, zoneinfo. Token dari variabel lingkungan `BOT_TOKEN`.
+Python, python-telegram-bot (`JobQueue`), FastAPI, SQLite, PostgreSQL (`psycopg`), `zoneinfo` + `tzdata`, `pytest`, Docker, Vercel, Neon, `cron-job.org`. Token & rahasia dari variabel lingkungan (`BOT_TOKEN`, `DATABASE_URL`, `WEBHOOK_SECRET`, `CRON_SECRET`).
 
 ## Status
 - [x] `/start`
 - [x] `/tambah Nama | YYYY-MM-DD HH:MM`, `/list`, `/hapus <nomor>`
-- [x] Pengingat otomatis: H-3, H-1, 3 jam sebelum, dan saat deadline (dicek tiap 60 detik)
+- [x] Pengingat otomatis: H-3, H-1, 3 jam sebelum, dan saat deadline (dicek tiap 60 detik di mode lokal atau lewat Cron di mode cloud)
 - [x] Uji di Telegram asli (termasuk perbaikan pembersihan BOT_TOKEN/env dan pengabaian pesan edit)
-- [x] Unit test dengan pytest (`tests/test_bot.py`)
+- [x] Unit test dengan pytest (52 unit test di `tests/test_bot.py` & `tests/test_server.py`)
 - [x] Tombol "✅ Selesai" pada pesan pengingat (`InlineKeyboard` & `CallbackQueryHandler`)
-- [x] File kesiapan deploy (`Dockerfile`, `.dockerignore`, `Procfile`, `.env.example`) dan pelengkapan `README.md`
-- [ ] Hosting agar hidup terus
-- [ ] Screenshot di README dan uji coba oleh teman sekelas
+- [x] File kesiapan deploy (`Dockerfile`, `.dockerignore`, `Procfile`, `.env.example`, `api/index.py`, `vercel.json`)
+- [x] Hosting 24 jam gratis (Vercel FastAPI Webhook + Neon PostgreSQL + cron-job.org)
+- [x] Screenshot asli Telegram HP di `README.md`
+- [ ] Uji coba oleh teman sekelas
 
 ## Keputusan desain
 - Zona waktu bawaan `Asia/Makassar` (WITA), bisa diganti lewat variabel `ZONA`.
 - Kolom `tahap` (0-4) mencatat batas pengingat yang sudah terlewati, supaya tidak terkirim dua kali. Batas yang sudah lewat saat tugas dibuat dilewati.
-- `/hapus` mengecek `chat_id`, jadi satu chat tidak bisa menghapus tugas chat lain.
+- `/hapus` dan tombol `✅ Selesai` mengecek `chat_id`, jadi satu chat tidak bisa menghapus tugas chat lain.
 - Log `httpx` diredam agar token tidak tercatat.
-- Lokasi database bisa diganti lewat variabel `DB_FILE`, dan `siapkan_db()` otomatis membuat folder induknya jika belum ada (mendukung mount volume seperti `/data/tugas.db`).
+- Mode dual database: memakai SQLite (`DB_FILE`, folder induknya dibuat otomatis) bila `DATABASE_URL` kosong, dan PostgreSQL (`psycopg`, `chat_id BIGINT`, `prepare_threshold=None`) bila `DATABASE_URL` diisi.
+- Endpoint serverless di `api/index.py` (memakai preset `"framework": "fastapi"` di `vercel.json` tanpa rewrite path): `/api/webhook` diverifikasi dengan header `X-Telegram-Bot-Api-Secret-Token` (`WEBHOOK_SECRET`) dan `/api/cron` dengan `X-Cron-Secret`/`Authorization: Bearer` (`CRON_SECRET`) menggunakan `hmac.compare_digest`.
 
 ## Ide pengembangan (belum dikerjakan)
 1. Pengingat untuk grup kelas (perlu diputuskan siapa yang boleh menghapus)
@@ -45,4 +47,4 @@ python bot.py
 ```
 
 ## File kode
-Ada di folder yang sama dengan dokumen ini: `bot.py`, `requirements.txt`, `requirements-dev.txt`, `pytest.ini`, `tests/test_bot.py`, `Dockerfile`, `.dockerignore`, `Procfile`, `.env.example`, `.gitignore`, `README.md`.
+Ada di folder yang sama dengan dokumen ini: `api/index.py`, `assets/`, `bot.py`, `vercel.json`, `requirements.txt`, `requirements-dev.txt`, `pytest.ini`, `tests/test_bot.py`, `tests/test_server.py`, `Dockerfile`, `.dockerignore`, `Procfile`, `.env.example`, `.gitignore`, `README.md`.
