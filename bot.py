@@ -196,8 +196,10 @@ def tombol_selesai(nomor):
     )
 
 
-async def cek_pengingat(context: ContextTypes.DEFAULT_TYPE):
+def tugas_perlu_diingatkan():
+    """Ambil daftar tugas yang baru melewati batas pengingat: [(nomor, chat_id, pesan, tahap_baru)]."""
     baris, _ = jalankan("SELECT id, chat_id, nama, deadline, tahap FROM tugas")
+    kandidat = []
     for nomor, chat_id, nama, deadline, tahap in baris:
         sisa = sisa_waktu(deadline)
         tahap_baru = hitung_tahap(sisa)
@@ -207,8 +209,14 @@ async def cek_pengingat(context: ContextTypes.DEFAULT_TYPE):
             pesan = f"⏰ {tulis_sisa(sisa)} lagi: {nama} ({deadline})"
         else:
             pesan = f"🚨 Waktunya habis: {nama} ({deadline})"
+        kandidat.append((nomor, chat_id, pesan, tahap_baru))
+    return kandidat
+
+
+async def kirim_daftar_pengingat(tg_bot, daftar_kandidat):
+    for nomor, chat_id, pesan, tahap_baru in daftar_kandidat:
         try:
-            await context.bot.send_message(
+            await tg_bot.send_message(
                 chat_id=chat_id,
                 text=pesan,
                 reply_markup=tombol_selesai(nomor),
@@ -221,11 +229,21 @@ async def cek_pengingat(context: ContextTypes.DEFAULT_TYPE):
         jalankan("UPDATE tugas SET tahap = ? WHERE id = ?", (tahap_baru, nomor))
 
 
+async def cek_pengingat(context: ContextTypes.DEFAULT_TYPE):
+    kandidat = tugas_perlu_diingatkan()
+    if not kandidat:
+        return
+    await kirim_daftar_pengingat(context.bot, kandidat)
+
+
 async def selesai_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.data:
         return
-    await query.answer()
+    try:
+        await query.answer()
+    except BadRequest:
+        logging.debug("Callback query sudah kedaluwarsa saat answer()")
     if not update.effective_chat:
         return
     try:
@@ -297,8 +315,16 @@ async def proses_update_webhook(payload, token):
 async def jalankan_pengingat_sekali(token):
     """Jalankan satu kali pengecekan pengingat (dipanggil oleh endpoint Cron)."""
     siapkan_db()
-    async with Bot(token=token) as tg_bot:
-        await cek_pengingat(SimpleNamespace(bot=tg_bot))
+    kandidat = tugas_perlu_diingatkan()
+    if not kandidat:
+        return
+    try:
+        async with Bot(token=token) as tg_bot:
+            await kirim_daftar_pengingat(tg_bot, kandidat)
+    except TelegramError:
+        logging.exception(
+            "Gagal menghubungi Telegram saat cron, dicoba lagi di jadwal berikutnya"
+        )
 
 
 def main():

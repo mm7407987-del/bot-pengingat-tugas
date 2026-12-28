@@ -14,7 +14,7 @@ from telegram import (
     Update,
     User,
 )
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
 from telegram.ext import CallbackQueryHandler, CommandHandler, filters
 
 import bot
@@ -50,14 +50,17 @@ class BotPalsu:
 class CallbackQueryPalsu:
     """Tiruan objek CallbackQuery untuk menguji klik tombol inline."""
 
-    def __init__(self, data="", teks_pesan="", error_edit=None):
+    def __init__(self, data="", teks_pesan="", error_edit=None, error_answer=None):
         self.data = data
         self.message = SimpleNamespace(text=teks_pesan) if teks_pesan is not None else None
         self.dijawab = False
         self.teks_edit = []
         self.error_edit = error_edit
+        self.error_answer = error_answer
 
     async def answer(self, **kwargs):
+        if self.error_answer is not None:
+            raise self.error_answer
         self.dijawab = True
 
     async def edit_message_text(self, text, **kwargs):
@@ -75,10 +78,20 @@ def buat_update(chat_id=100, text="", ada_pesan=True):
 
 
 def buat_update_callback(
-    chat_id=100, data="selesai:1", teks_pesan="", error_edit=None, ada_query=True
+    chat_id=100,
+    data="selesai:1",
+    teks_pesan="",
+    error_edit=None,
+    error_answer=None,
+    ada_query=True,
 ):
     query = (
-        CallbackQueryPalsu(data=data, teks_pesan=teks_pesan, error_edit=error_edit)
+        CallbackQueryPalsu(
+            data=data,
+            teks_pesan=teks_pesan,
+            error_edit=error_edit,
+            error_answer=error_answer,
+        )
         if ada_query
         else None
     )
@@ -664,3 +677,70 @@ def test_buat_aplikasi_mode_serverless_tanpa_job_queue():
     app = bot.buat_aplikasi("123:ABC", dengan_job_queue=False)
     assert app.job_queue is None
     assert len(app.handlers[0]) == 5
+
+
+def test_jalankan_pengingat_sekali_tanpa_kandidat_tidak_hubungi_telegram(
+    db_uji, monkeypatch
+):
+    atur_waktu(monkeypatch, 2026, 12, 20, 10, 0)
+    asyncio.run(
+        bot.tambah(
+            buat_update(chat_id=100, text="/tambah Laporan | 2026-12-25 10:00"),
+            buat_context(),
+        )
+    )
+
+    def bot_dilarang(*args, **kwargs):
+        raise AssertionError("Bot Telegram tidak seharusnya dihubungi saat tidak ada kandidat")
+
+    monkeypatch.setattr(bot, "Bot", bot_dilarang)
+    asyncio.run(bot.jalankan_pengingat_sekali("123:ABC"))
+
+
+def test_jalankan_pengingat_sekali_tahan_telegram_error_saat_inisialisasi(
+    db_uji, monkeypatch
+):
+    atur_waktu(monkeypatch, 2026, 12, 20, 10, 0)
+    asyncio.run(
+        bot.tambah(
+            buat_update(chat_id=100, text="/tambah Laporan | 2026-12-25 10:00"),
+            buat_context(),
+        )
+    )
+
+    class BotTimeout:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            raise TimedOut("Timed out")
+
+        async def __aexit__(self, *args):
+            return False
+
+    atur_waktu(monkeypatch, 2026, 12, 22, 10, 0)
+    monkeypatch.setattr(bot, "Bot", BotTimeout)
+    asyncio.run(bot.jalankan_pengingat_sekali("123:ABC"))
+    assert isi_tabel_tugas()[0][4] == 0
+
+
+def test_selesai_callback_tahan_bad_request_saat_answer(db_uji, monkeypatch):
+    atur_waktu(monkeypatch, 2026, 12, 20, 10, 0)
+    asyncio.run(
+        bot.tambah(
+            buat_update(chat_id=100, text="/tambah Laporan | 2026-12-25 10:00"),
+            buat_context(),
+        )
+    )
+
+    u_cb = buat_update_callback(
+        chat_id=100,
+        data="selesai:1",
+        teks_pesan="⏰ 3 hari lagi: Laporan",
+        error_answer=BadRequest("Query is too old and response timeout expired or query id is invalid"),
+    )
+    asyncio.run(bot.selesai_callback(u_cb, buat_context()))
+    assert isi_tabel_tugas() == []
+    assert u_cb.callback_query.teks_edit == [
+        "⏰ 3 hari lagi: Laporan\n\n✅ Ditandai selesai."
+    ]
